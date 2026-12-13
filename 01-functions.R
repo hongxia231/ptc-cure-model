@@ -1,406 +1,479 @@
-getlambda <- function(lam,dRbet,delta){
+###############################################################################
+## 01-functions.R
+##
+## Estimating routines for the marginal promotion time cure model with
+## clustered failure times.
+##
+##   getlambda  : scalar equation that determines the Lagrange multiplier of
+##                the Breslow-type baseline, solved by uniroot()
+##   geq        : GEE fit of the regression coefficients under a working
+##                correlation structure
+##   geq_BIC    : the same fit with a user-supplied working correlation matrix
+##                (used by the LARS-based procedure)
+##   vargee     : sandwich variance for geq()
+##   vargee_BIC : sandwich variance for geq_BIC()
+##   qeq        : QIF fit of the regression coefficients
+##   varqif     : sandwich variance for qeq()
+##
+## Model: the promotion time cure model with survival function
+##   S(t | x) = exp( -baseF(t) * exp(x'beta) ),
+## where baseF is the cumulative baseline hazard of the promotion time.
+##
+## Conventions used below
+##   Time   : follow-up time, right-censored
+##   Status : 1 = observed failure, 0 = right-censored (cured subjects are
+##            censored by construction)
+##   id     : cluster label; K = number of clusters, n = vector of cluster
+##            sizes, and n[i] is the size of cluster i
+##   mu     : exp(X %*% beta), the conditional mean of the promotion time
+##   dRbet  : risk-set sum, dRbet[i] = sum_j mu[j] * 1(Time[j] >= Time[i])
+##   baseF  : estimated cumulative baseline hazard at each observed time
+##   QC     : working correlation matrix of the current cluster
+##   pphi   : over-dispersion parameter, estimated from the Pearson residuals
+###############################################################################
 
-  val <- sum(1/(dRbet[delta==1]-lam)) - 1
+
+#' Lagrange multiplier of the baseline cumulative hazard
+#'
+#' The Breslow-type estimator of the cumulative hazard is written as a
+#' weighted sum in which the Lagrange multiplier \code{lam} solves
+#' \deqn{ \sum_{i: \delta_i = 1} 1 / (R_i - lam) = 1, }
+#' with \eqn{R_i} the risk-set sum of observation \eqn{i}.
+#'
+#' @param lam candidate value of the multiplier.
+#' @param dRbet vector of risk-set sums, one entry per observation.
+#' @param delta event indicator, 1 = observed failure, 0 = right-censored.
+#'
+#' @return the value of the equation at \code{lam}; its root is located by
+#'   \code{uniroot}.
+getlambda <- function(lam, dRbet, delta) {
+
+  val <- sum(1 / (dRbet[delta == 1] - lam)) - 1
   return(val)
 
 }
 
 
-
-
-
-
-
-
-#' Title General estimation equations for the covariate coefficients estimation
+#' GEE estimation of the regression coefficients
 #'
-#' @description Estimation the covariate coefficients using the GEE approach.
+#' Solves the generalized estimating equations of the marginal promotion time
+#' cure model with the working correlation structure given by \code{corstr}.
+#' The baseline cumulative hazard and the correlation parameter are updated
+#' together with the coefficients at every Newton-Raphson step.
 #'
-#' @param Time right censored data which is the follow up time.
-#' @param Status right censored data which is the follow up time.
-#' @param X a matrix of covariates that that may have effect on the failure times.
-#' @param beta the initial value of the covariate coefficients.
-#' @param id a vector which identifies the clusters. The length of \code{id} should be the same as the number of observations.
-#' @param eps tolerance for convergence. Iteration stops once the relative change in deviance is less than \code{eps}.
-#' @param corstr a character string specifying the correlation structure. The following are permitted: \code{independence}, \code{exchangeable} and \code{AR1}.
-#' @param itermax specifies the maximum iteration number. If the convergence criterion is not met, the iteration will be stopped after \code{itermax} iterations and
-#' the estimates will be based on the last iteration.
+#' @param Time vector of right-censored follow-up times.
+#' @param Status event indicator, 1 = observed failure, 0 = right-censored.
+#' @param X covariate matrix, one row per observation.
+#' @param beta initial value of the regression coefficients.
+#' @param id cluster label; its length must equal the number of observations.
+#' @param eps convergence tolerance; iteration stops once the largest absolute
+#'   change in the coefficients falls below \code{eps}.
+#' @param corstr working correlation structure, one of \code{"independence"},
+#'   \code{"exchangeable"} or \code{"AR1"}.
+#' @param itermax maximum number of iterations; if convergence is not reached
+#'   within \code{itermax} steps the last iterate is returned.
 #'
-#' @export geq
-
-#'Time: 随访时间的右删失数据。
-#'Status: 右删失数据对应的生存状态（例如，1表示事件发生，0表示删失）。
-#'X: 一个协变量矩阵，包含可能影响生存时间的变量。
-#'beta: 协变量系数的初始值。
-#'id: 用于标识每个聚类（例如患者、组等）。id的长度应与Time和Status的长度一致。
-#'eps: 收敛容忍度。如果偏差的相对变化小于eps，则停止迭代。
-#'corstr: 相关结构的字符字符串，可以是independence（独立性）、exchangeable（可交换性）或AR1（一阶自回归）。
-#'itermax: 最大迭代次数。如果在最大迭代次数内未达到收敛标准，则返回最后一次迭代的估计值。
-
-
-
+#' @return a list with the estimated coefficients \code{beta}, the estimated
+#'   correlation parameter \code{rho}, the convergence flag \code{convergence}
+#'   and the estimated cumulative baseline hazard \code{baseFF}.
+#'
+#' @export
 geq <- function(Time, Status, X, beta, id, eps, corstr, itermax) {
 
-
-  t11 <- sort(Time[Status==1])
+  ## Ordered failure times and the number of observed events
+  t11 <- sort(Time[Status == 1])
   kk <- sum(Status)
+
+  ## Number of clusters and the vector of cluster sizes
   K <- length(unique(id))
   n <- as.vector(table(id))
-  gbeta <- beta1 <-beta
 
-  mu <- exp(X %*% gbeta )
+  ## Starting values of the Newton-Raphson iteration
+  gbeta <- beta1 <- beta
 
-#'t11: 存储事件发生的时间点，并按升序排列。
-#'kk: 事件发生的次数。
-#'K: 聚类的数量（每个id表示一个聚类）。
-#'n: 各个聚类的大小。
-#'gbeta: 当前的协变量系数（从beta开始）。
-#'mu: 计算的预期值（即基于当前beta的生存率）。
+  ## Conditional mean of the promotion time
+  mu <- exp(X %*% gbeta)
 
-
-  dRbet <- sapply(1:sum(n),function(i){
-    sum( mu*(Time>=Time[i]) )
+  ## Risk-set sum of every observation, dRbet[i] = sum_j mu_j 1(Time_j >= Time_i)
+  dRbet <- sapply(1:sum(n), function(i) {
+    sum(mu * (Time >= Time[i]))
   })
-#'计算每个观测值的累计生存率（dRbet），即计算从该时间点及以后所有事件的贡献。
 
-  Rbet.min <- min(dRbet[Status==1])
-  interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-  lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                    dRbet=dRbet,delta=Status)$root
+  ## Bracket the Lagrange multiplier around the smallest risk-set sum of the
+  ## failures, then solve the multiplier equation
+  Rbet.min <- min(dRbet[Status == 1])
+  interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+  lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                    dRbet = dRbet, delta = Status)$root
 
-#'Rbet.min: 计算 dRbet 中所有 Status == 1 的元素的最小值。
-#这一步的目的是找到事件发生的最小累计生存率。
-#'uniroot: 这是一个R中的函数，用于在给定区间内求解一个一元函数的零点（即使得函数值为零的点）。uniroot 函数的参数包括：
-#'getlambda: 要求解零点的函数。
-#'interval: 求解零点的区间。
-#'tol: 求解的容忍度，指定计算零点时的精度。
-#'dRbet: 传递给 getlambda 函数的额外参数，这里是每个观测值的累计生存率。
-#'delta: 传递给 getlambda 函数的额外参数，这里是 Status 向量，表示每个观测值的生存状态。
-#'uniroot 函数通过在 interval 区间内找到一个零点，使得 getlambda 函数的值接近零。最后，它返回这个零点值，并将其存储在 lambet 变量中。
-
-
-  baseF <- sapply(Time,function(tmj){
-    sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+  ## Breslow-type estimate of the cumulative hazard at each observed time
+  baseF <- sapply(Time, function(tmj) {
+    sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
   })
-#计算每个时间点的基准生存函数（baseF），这是每个观察值在某一时间点的事件发生的概率。
 
+  ## Guard against a zero denominator in the pseudo-response
   baseF1 <- baseF
-  baseF1[baseF1==0] <- 1e-08
+  baseF1[baseF1 == 0] <- 1e-08
 
-  newY1 <- Status/baseF1
-  W1 <- diag( baseF )
+  ## Pseudo-response and the diagonal weight matrix
+  newY1 <- Status / baseF1
+  W1 <- diag(baseF)
 
-  res <- as.vector((newY1 - mu)/sqrt(mu))
-#计算每个观测值的标准化残差。
+  ## Standardized (Pearson) residuals
+  res <- as.vector((newY1 - mu) / sqrt(mu))
 
+  ## Over-dispersion parameter and the sum of cross-products used for rho
   rres <- 0
-  pphi <- sum(res^2)/(sum(n) - dim(X)[2] )
+  pphi <- sum(res^2) / (sum(n) - dim(X)[2])
+
+  ## Reshape the residuals into a K x max(n) matrix and transpose it, so that
+  ## row i holds the residuals of cluster i
   resm <- matrix(0, ncol = K, nrow = max(n))
   for (i in 1:K) {
     resm[1:n[i], i] <- res[id == i]
   }
   res <- resm
   res <- t(res)
-  if(corstr=="independence"){
-    rho <- 0
-  }else if(corstr=="exchangeable"){
-    for (i in 1:K) {
-      if (n[i] == 1){
-        rres <- rres + res[i, 1] }else {
-          for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * sum(res[i, (j + 1):n[i]])
-        }
-    }
-    rho <- (pphi^(-1)) * rres/(sum(n * (n - 1))/2 -dim(X)[2]  )
 
-  }else if(corstr=="AR1"){
+  ## Method-of-moments estimate of the correlation parameter
+  if (corstr == "independence") {
+    rho <- 0
+  } else if (corstr == "exchangeable") {
+    ## Sum of the cross-products of all distinct pairs within each cluster
     for (i in 1:K) {
-      if (n[i] == 1)
-        rres <- rres + res[i, 1] else {
-          for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * res[i, j+1]
-        }
+      if (n[i] == 1) {
+        rres <- rres + res[i, 1]
+      } else {
+        for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * sum(res[i, (j + 1):n[i]])
+      }
     }
-    rho <- (pphi^(-1)) * rres/(sum((n - 1)) - dim(X)[2]  )
+    rho <- (pphi^(-1)) * rres / (sum(n * (n - 1)) / 2 - dim(X)[2])
+
+  } else if (corstr == "AR1") {
+    ## Sum of the cross-products of adjacent pairs within each cluster
+    for (i in 1:K) {
+      if (n[i] == 1) rres <- rres + res[i, 1] else {
+        for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * res[i, j + 1]
+      }
+    }
+    rho <- (pphi^(-1)) * rres / (sum((n - 1)) - dim(X)[2])
 
   }
 
-  S1 <- (Status - mu*baseF)
+  ## Residual vector that enters the estimating equations
+  S1 <- (Status - mu * baseF)
   SK1 <- 1
-  repeat{
+  repeat {
 
-    if(corstr=="independence"){
+    ## Working correlation matrix of the first cluster
+    if (corstr == "independence") {
       QC <- diag(n[1])
-    }else if(corstr=="exchangeable"){
-      QC=matrix(rho,n[1],n[1])
-      diag(QC)=1
-    }else if(corstr=="AR1"){
+    } else if (corstr == "exchangeable") {
+      QC = matrix(rho, n[1], n[1])
+      diag(QC) = 1
+    } else if (corstr == "AR1") {
       exponent <- abs(matrix(1:n[1] - 1, nrow = n[1], ncol = n[1], byrow = TRUE) - (1:n[1] - 1))
-      QC=rho^exponent
+      QC = rho^exponent
     }
 
-    W1=diag(baseF[id==1])
-    D1=diag(mu[id==1])%*%X[id==1,]
-    V1=ginv( sqrt(diag(mu[id==1])) )%*%(pphi^(-1)*ginv(QC))%*%ginv( sqrt(diag(mu[id==1])) )
-    G=t(D1)%*%V1%*%S1[id==1]
-    G1=-t(D1)%*%V1%*%W1%*%D1
-#对应的两个广义估计方程，一个是G1是对beta求导，用于后面N-R迭代公式的（第一个个体）
+    ## Derivative of mu with respect to beta, and the working covariance
+    W1 = diag(baseF[id == 1])
+    D1 = diag(mu[id == 1]) %*% X[id == 1, ]
+    V1 = ginv(sqrt(diag(mu[id == 1]))) %*% (pphi^(-1) * ginv(QC)) %*% ginv(sqrt(diag(mu[id == 1])))
 
-    for(i in 2:K)
+    ## G is the value of the estimating equations and G1 its derivative with
+    ## respect to beta, evaluated for the first cluster
+    G = t(D1) %*% V1 %*% S1[id == 1]
+    G1 = -t(D1) %*% V1 %*% W1 %*% D1
+
+    ## Accumulate the contributions of the remaining clusters
+    for (i in 2:K)
     {
-      if(corstr=="independence"){
+      if (corstr == "independence") {
         QC <- diag(n[i])
-      }else if(corstr=="exchangeable"){
-        QC=matrix(rho,n[i],n[i])
-        diag(QC)=1
-      }else if(corstr=="AR1"){
+      } else if (corstr == "exchangeable") {
+        QC = matrix(rho, n[i], n[i])
+        diag(QC) = 1
+      } else if (corstr == "AR1") {
         exponent <- abs(matrix(1:n[i] - 1, nrow = n[i], ncol = n[i], byrow = TRUE) - (1:n[i] - 1))
-        QC=rho^exponent
+        QC = rho^exponent
       }
 
-      W1=diag(baseF[id==i])
-      D1=diag(mu[id==i])%*%(X[id==i,])
-      V1=ginv( sqrt(diag(mu[id==i])) )%*%(pphi^(-1)*ginv(QC))%*%ginv( sqrt(diag(mu[id==i])) )
+      W1 = diag(baseF[id == i])
+      D1 = diag(mu[id == i]) %*% (X[id == i, ])
+      V1 = ginv(sqrt(diag(mu[id == i]))) %*% (pphi^(-1) * ginv(QC)) %*% ginv(sqrt(diag(mu[id == i])))
 
-      G_1=t(D1)%*%V1%*%S1[id==i]
-      G=G+G_1
+      G_1 = t(D1) %*% V1 %*% S1[id == i]
+      G = G + G_1
 
-
-      G11=-t(D1)%*%V1%*%W1%*%D1
-      G1=G1+G11
+      G11 = -t(D1) %*% V1 %*% W1 %*% D1
+      G1 = G1 + G11
 
     }
 
+    ## Newton-Raphson update of the coefficients
+    gbeta = gbeta - ginv(G1) %*% G
 
-    gbeta=gbeta-ginv(G1)%*%G
+    ## Update mu, the risk-set sums, the baseline and the residual vector with
+    ## the new coefficients
+    mu <- exp(X %*% gbeta)
 
-    mu <- exp(X %*% gbeta )
-
-    dRbet <- sapply(1:sum(n),function(i){
-      sum( mu*(Time>=Time[i]) )
+    dRbet <- sapply(1:sum(n), function(i) {
+      sum(mu * (Time >= Time[i]))
     })
-    Rbet.min <- min(dRbet[Status==1])
-    interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-    lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                      dRbet=dRbet,delta=Status)$root
+    Rbet.min <- min(dRbet[Status == 1])
+    interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+    lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                      dRbet = dRbet, delta = Status)$root
 
-    baseF <- sapply(Time,function(tmj){
-      sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+    baseF <- sapply(Time, function(tmj) {
+      sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
     })
 
-    S1 <- (Status - mu*baseF)
+    S1 <- (Status - mu * baseF)
 
-    if( any(abs( gbeta-beta1)>eps) & SK1 <= itermax ) {
+    ## Stop once no coefficient moves by more than eps, or at itermax steps
+    if (any(abs(gbeta - beta1) > eps) & SK1 <= itermax) {
       beta1 <- gbeta
       SK1 <- SK1 + 1
-    }else break
+    } else break
   }
   convergence <- (SK1 <= itermax)
-  list(beta = gbeta, rho = rho, convergence=convergence,baseFF=baseF)
+  list(beta = gbeta, rho = rho, convergence = convergence, baseFF = baseF)
 }
 
-getlambda <- function(lam,dRbet,delta){
 
-  val <- sum(1/(dRbet[delta==1]-lam)) - 1
+## getlambda() is repeated here, as in the original file, so that every block
+## below can be sourced on its own
+getlambda <- function(lam, dRbet, delta) {
+
+  val <- sum(1 / (dRbet[delta == 1] - lam)) - 1
   return(val)
 
 }
 
 
-#' Title General estimation equations for the covariate coefficients estimation
+#' GEE estimation with a fixed working correlation matrix
 #'
-#' @description Estimation the covariate coefficients using the GEE approach.
+#' Same algorithm as \code{geq}, except that the working correlation matrix is
+#' not estimated from the data but supplied through
+#' \code{matrix_inverse_estimated}. The argument holds the inverse of the
+#' working correlation matrix; it is used as it is passed in, which is what
+#' allows the LARS-based procedure to plug in its selected structure.
 #'
-#' @param Time right censored data which is the follow up time.
-#' @param Status right censored data which is the follow up time.
-#' @param X a matrix of covariates that that may have effect on the failure times.
-#' @param beta the initial value of the covariate coefficients.
-#' @param id a vector which identifies the clusters. The length of \code{id} should be the same as the number of observations.
-#' @param eps tolerance for convergence. Iteration stops once the relative change in deviance is less than \code{eps}.
-#' @param corstr a character string specifying the correlation structure. The following are permitted: \code{independence}, \code{exchangeable} and \code{AR1}.
-#' @param itermax specifies the maximum iteration number. If the convergence criterion is not met, the iteration will be stopped after \code{itermax} iterations and
-#' the estimates will be based on the last iteration.
+#' @param Time vector of right-censored follow-up times.
+#' @param Status event indicator, 1 = observed failure, 0 = right-censored.
+#' @param X covariate matrix, one row per observation.
+#' @param beta initial value of the regression coefficients.
+#' @param id cluster label, of the same length as \code{Time}.
+#' @param eps convergence tolerance for the coefficients.
+#' @param matrix_inverse_estimated inverse of the working correlation matrix
+#'   (the object named \code{QC} in the iteration).
+#' @param itermax maximum number of iterations.
 #'
-#' @export geq
-
-
-
-
+#' @return a list with the estimated coefficients \code{beta} and the
+#'   convergence flag \code{convergence}.
+#'
+#' @export
 geq_BIC <- function(Time, Status, X, beta, id, eps, matrix_inverse_estimated, itermax) {
 
-
-  t11 <- sort(Time[Status==1])
+  ## Ordered failure times and the number of observed events
+  t11 <- sort(Time[Status == 1])
   kk <- sum(Status)
+
+  ## Number of clusters and the vector of cluster sizes
   K <- length(unique(id))
   n <- as.vector(table(id))
-  gbeta <- beta1 <-beta
 
-  mu <- exp(X %*% gbeta )
+  ## Starting values of the Newton-Raphson iteration
+  gbeta <- beta1 <- beta
 
+  ## Conditional mean of the promotion time
+  mu <- exp(X %*% gbeta)
 
-  dRbet <- sapply(1:sum(n),function(i){
-    sum( mu*(Time>=Time[i]) )
+  ## Risk-set sums
+  dRbet <- sapply(1:sum(n), function(i) {
+    sum(mu * (Time >= Time[i]))
   })
 
-  Rbet.min <- min(dRbet[Status==1])
-  interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-  lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                    dRbet=dRbet,delta=Status)$root
+  ## Lagrange multiplier and the resulting cumulative baseline hazard
+  Rbet.min <- min(dRbet[Status == 1])
+  interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+  lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                    dRbet = dRbet, delta = Status)$root
 
-  baseF <- sapply(Time,function(tmj){
-    sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+  baseF <- sapply(Time, function(tmj) {
+    sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
   })
 
+  ## Pseudo-response, weight matrix and residuals
   baseF1 <- baseF
-  baseF1[baseF1==0] <- 1e-08
+  baseF1[baseF1 == 0] <- 1e-08
 
-  newY1 <- Status/baseF1
-  W1 <- diag( baseF )
+  newY1 <- Status / baseF1
+  W1 <- diag(baseF)
 
-  res <- as.vector((newY1 - mu)/sqrt(mu))
-#计算每个观测值的标准化残差。
+  res <- as.vector((newY1 - mu) / sqrt(mu))
 
-  pphi <- sum(res^2)/(sum(n) - dim(X)[2] )
- 
+  ## Over-dispersion parameter; no correlation parameter is needed here
+  pphi <- sum(res^2) / (sum(n) - dim(X)[2])
 
-
-
-  S1 <- (Status - mu*baseF)
+  ## Residual vector that enters the estimating equations
+  S1 <- (Status - mu * baseF)
   SK1 <- 1
-  repeat{
+  repeat {
 
- QC <- matrix_inverse_estimated
-
-
-    W1=diag(baseF[id==1])
-    D1=diag(mu[id==1])%*%X[id==1,]
-    V1=ginv( sqrt(diag(mu[id==1])) )%*%(pphi^(-1)*QC)%*%ginv( sqrt(diag(mu[id==1])) )
-    G=t(D1)%*%V1%*%S1[id==1]
-    G1=-t(D1)%*%V1%*%W1%*%D1
-#对应的两个广义估计方程，一个是G1是对beta求导，用于后面N-R迭代公式的（第一个个体）
-
-    for(i in 2:K)
-    {
+    ## Working correlation matrix supplied by the caller
     QC <- matrix_inverse_estimated
 
+    ## Derivative of mu with respect to beta, and the working covariance
+    W1 = diag(baseF[id == 1])
+    D1 = diag(mu[id == 1]) %*% X[id == 1, ]
+    V1 = ginv(sqrt(diag(mu[id == 1]))) %*% (pphi^(-1) * QC) %*% ginv(sqrt(diag(mu[id == 1])))
 
-      W1=diag(baseF[id==i])
-      D1=diag(mu[id==i])%*%(X[id==i,])
-      V1=ginv( sqrt(diag(mu[id==i])) )%*%(pphi^(-1)*QC)%*%ginv( sqrt(diag(mu[id==i])) )
+    ## Estimating equations and their derivative for the first cluster
+    G = t(D1) %*% V1 %*% S1[id == 1]
+    G1 = -t(D1) %*% V1 %*% W1 %*% D1
 
-      G_1=t(D1)%*%V1%*%S1[id==i]
-      G=G+G_1
+    ## Accumulate the contributions of the remaining clusters
+    for (i in 2:K)
+    {
+      QC <- matrix_inverse_estimated
 
+      W1 = diag(baseF[id == i])
+      D1 = diag(mu[id == i]) %*% (X[id == i, ])
+      V1 = ginv(sqrt(diag(mu[id == i]))) %*% (pphi^(-1) * QC) %*% ginv(sqrt(diag(mu[id == i])))
 
-      G11=-t(D1)%*%V1%*%W1%*%D1
-      G1=G1+G11
+      G_1 = t(D1) %*% V1 %*% S1[id == i]
+      G = G + G_1
+
+      G11 = -t(D1) %*% V1 %*% W1 %*% D1
+      G1 = G1 + G11
 
     }
 
+    ## Newton-Raphson update of the coefficients
+    gbeta = gbeta - ginv(G1) %*% G
 
-    gbeta=gbeta-ginv(G1)%*%G
+    ## Refresh mu, the risk-set sums, the baseline and the residuals
+    mu <- exp(X %*% gbeta)
 
-    mu <- exp(X %*% gbeta )
-
-    dRbet <- sapply(1:sum(n),function(i){
-      sum( mu*(Time>=Time[i]) )
+    dRbet <- sapply(1:sum(n), function(i) {
+      sum(mu * (Time >= Time[i]))
     })
-    Rbet.min <- min(dRbet[Status==1])
-    interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-    lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                      dRbet=dRbet,delta=Status)$root
+    Rbet.min <- min(dRbet[Status == 1])
+    interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+    lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                      dRbet = dRbet, delta = Status)$root
 
-    baseF <- sapply(Time,function(tmj){
-      sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+    baseF <- sapply(Time, function(tmj) {
+      sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
     })
 
-    S1 <- (Status - mu*baseF)
+    S1 <- (Status - mu * baseF)
 
-    if( any(abs( gbeta-beta1)>eps) & SK1 <= itermax ) {
+    ## Stopping rule
+    if (any(abs(gbeta - beta1) > eps) & SK1 <= itermax) {
       beta1 <- gbeta
       SK1 <- SK1 + 1
-    }else break
+    } else break
   }
   convergence <- (SK1 <= itermax)
-  list(beta = gbeta, convergence=convergence)
+  list(beta = gbeta, convergence = convergence)
 }
 
-getlambda <- function(lam,dRbet,delta){
 
-  val <- sum(1/(dRbet[delta==1]-lam)) - 1
+## getlambda() is repeated here as well, so that the variance routines below
+## can be sourced on their own
+getlambda <- function(lam, dRbet, delta) {
+
+  val <- sum(1 / (dRbet[delta == 1] - lam)) - 1
   return(val)
 
 }
 
 
-#' Title  Estimate Variance of coefficients estimation from the GEE approach with a sandwich formula
+#' Sandwich variance of the GEE estimator
 #'
-#' @description Calculate the variance estimates using the sandwich formula.
+#' Computes the model-based and the empirical part of the sandwich formula for
+#' the GEE estimator returned by \code{geq}, with the correlation parameter
+#' re-estimated from the residuals at the fitted coefficients.
 #'
-#' @param Time right censored data which is the follow up time.
-#' @param Status the censoring indicator, normally 0 = event of interest happens, and 0 = censoring
-#' @param X a matrix of covariates that may have effect on the failure times.
-#' @param id a vector which identifies the clusters. The length of \code{id} should be the same as the number of observations.
-#' @param beta covariate coefficients estimation from GEE method.
-#' @param corstr a character string specifying the correlation structure. The following are permitted: \code{independence}, \code{exchangeable} and \code{AR1}.
+#' @param Time vector of right-censored follow-up times.
+#' @param Status event indicator, 1 = observed failure, 0 = right-censored.
+#' @param X covariate matrix, one row per observation.
+#' @param id cluster label, of the same length as \code{Time}.
+#' @param beta coefficients returned by \code{geq}.
+#' @param corstr working correlation structure used in the fit.
 #'
-#' @export vargee
-
+#' @return a list with the variance vector \code{var_beta} and the standard
+#'   errors \code{sd_beta}.
+#'
+#' @export
 vargee <- function(Time, Status, X, id, beta, corstr) {
-  Kn<- length(id)
+  Kn <- length(id)
   K <- length(unique(id))
   n <- as.vector(table(id))
 
-  mu <- exp(X %*% beta )
+  ## Conditional mean of the promotion time at the fitted coefficients
+  mu <- exp(X %*% beta)
 
-  dRbet <- sapply(1:sum(n),function(i){
-    sum( mu*(Time>=Time[i]) )
+  ## Risk-set sums and the resulting cumulative baseline hazard
+  dRbet <- sapply(1:sum(n), function(i) {
+    sum(mu * (Time >= Time[i]))
   })
-  Rbet.min <- min(dRbet[Status==1])
-  interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-  lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                    dRbet=dRbet,delta=Status)$root
+  Rbet.min <- min(dRbet[Status == 1])
+  interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+  lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                    dRbet = dRbet, delta = Status)$root
 
-  baseF <- sapply(Time,function(tmj){
-    sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+  baseF <- sapply(Time, function(tmj) {
+    sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
   })
 
+  ## Pseudo-response, residual vector and Pearson residuals
   baseF1 <- baseF
-  baseF1[baseF1==0] <- 1e-8
-  S1 <- (Status - mu*baseF)
+  baseF1[baseF1 == 0] <- 1e-8
+  S1 <- (Status - mu * baseF)
 
-  Y1 <- Status/baseF1
+  Y1 <- Status / baseF1
 
   be <- beta
-  g1 <- rep(1,Kn)
-  S1=Y1-mu
-  res <- as.vector((Y1 - mu)/sqrt(mu))
-  rres <- 0
-  pphi <- sum(res^2)/(sum(n) - dim(X)[2])
+  g1 <- rep(1, Kn)
+  S1 = Y1 - mu
+  res <- as.vector((Y1 - mu) / sqrt(mu))
 
+  ## Over-dispersion parameter
+  rres <- 0
+  pphi <- sum(res^2) / (sum(n) - dim(X)[2])
+
+  ## Reshape the residuals into a K x max(n) matrix, one row per cluster
   resm <- matrix(0, ncol = K, nrow = max(n))
   for (i in 1:K) {
     resm[1:n[i], i] <- res[id == i]
   }
   res <- resm
   res <- t(res)
-  if(corstr=="exchangeable"){
+
+  ## Method-of-moments estimate of the correlation parameter
+  if (corstr == "exchangeable") {
     for (i in 1:K) {
-      if (n[i] == 1)
-        rres <- rres + res[i, 1] else {
-          for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * sum(res[i, (j + 1):n[i]])
-        }
+      if (n[i] == 1) rres <- rres + res[i, 1] else {
+        for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * sum(res[i, (j + 1):n[i]])
+      }
     }
-    rho <- (pphi^(-1)) * rres/(sum(n * (n - 1))/2 -dim(X)[2] )
-  }else if(corstr=="AR1"){
+    rho <- (pphi^(-1)) * rres / (sum(n * (n - 1)) / 2 - dim(X)[2])
+  } else if (corstr == "AR1") {
     for (i in 1:K) {
-      if (n[i] == 1)
-        rres <- rres + res[i, 1] else {
-          for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * res[i, j+1]
-        }
+      if (n[i] == 1) rres <- rres + res[i, 1] else {
+        for (j in 1:(n[i] - 1)) rres <- rres + res[i, j] * res[i, j + 1]
+      }
     }
-    rho <- (pphi^(-1)) * rres/(sum((n - 1)) - dim(X)[2]  )
+    rho <- (pphi^(-1)) * rres / (sum((n - 1)) - dim(X)[2])
   }
 
-
+  ## Derivative of the estimating function with respect to beta, accumulated
+  ## cluster by cluster
   z2 <- X
   c2 <- Status
   mu2 <- exp(z2 %*% be)
@@ -411,14 +484,15 @@ vargee <- function(Time, Status, X, id, beta, corstr) {
     for (w1 in 1:dim(z2)[2]) {
       for (i in 1:K) {
 
-        if(corstr=="independence"){
+        ## Working correlation matrix of cluster i
+        if (corstr == "independence") {
           QC <- diag(n[i])
-        }else if(corstr=="exchangeable"){
-          QC=matrix(rho,n[i],n[i])
-          diag(QC)=1
-        }else if(corstr=="AR1"){
+        } else if (corstr == "exchangeable") {
+          QC = matrix(rho, n[i], n[i])
+          diag(QC) = 1
+        } else if (corstr == "AR1") {
           exponent <- abs(matrix(1:n[i] - 1, nrow = n[i], ncol = n[i], byrow = TRUE) - (1:n[i] - 1))
-          QC=rho^exponent
+          QC = rho^exponent
         }
 
         IQ1 <- solve(QC)
@@ -439,18 +513,19 @@ vargee <- function(Time, Status, X, id, beta, corstr) {
         D2 <- BB1
         E2 <- z22[, w1] * mu22
         G2 <- diag(g22 * baseF22)
-        ABC1[i] <- A2 %*% (B2 %*%  C2 - D2 %*% G2 %*% E2)
+        ABC1[i] <- A2 %*% (B2 %*% C2 - D2 %*% G2 %*% E2)
       }
       VA1[v, w1] <- sum(ABC1) * (pphi^(-1))
       ABC1 <- rep(0, K)
     }
   }
 
-
+  ## Model-based part of the sandwich
   M <- -VA1
 
+  ## Empirical part of the sandwich, accumulated over the clusters
   fdv <- rep(0, dim(X)[2])
-  fdm <- matrix(0,dim(X)[2], dim(X)[2] )
+  fdm <- matrix(0, dim(X)[2], dim(X)[2])
   for (i in 1:K) {
     z22 <- X[id == i, ]
     mu22 <- mu[id == i]
@@ -460,67 +535,94 @@ vargee <- function(Time, Status, X, id, beta, corstr) {
 
     c22 <- c2[id == i]
     C2 <- (c22) - mu22 * baseF01
-    if(corstr=="independence"){
+
+    ## Working correlation matrix of cluster i
+    if (corstr == "independence") {
       Q1 <- diag(n[i])
-    }else  if(corstr=="exchangeable"){
-      Q1=matrix(rho,n[i],n[i])
-      diag(Q1)=1
-    }else if(corstr=="AR1"){
+    } else if (corstr == "exchangeable") {
+      Q1 = matrix(rho, n[i], n[i])
+      diag(Q1) = 1
+    } else if (corstr == "AR1") {
       exponent <- abs(matrix(1:n[i] - 1, nrow = n[i], ncol = n[i], byrow = TRUE) - (1:n[i] - 1))
-      Q1=rho^exponent
+      Q1 = rho^exponent
     }
     fdv <- t(mu22m %*% z22) %*% ginv(sqrt(mu22m) %*% Q1 %*% sqrt(mu22m) * pphi) %*% C2
     fdm1 <- fdv %*% t(fdv)
     fdm <- fdm + fdm1
   }
 
+  ## Sandwich variance and standard errors
   vcm <- ginv(M) %*% fdm %*% t(ginv(M))
-  var_beta <- diag( as.matrix(vcm) )
+  var_beta <- diag(as.matrix(vcm))
   sd_beta <- sqrt(var_beta)
   list(var_beta = var_beta, sd_beta = sd_beta)
 }
 
+
+#' Sandwich variance for the fixed-correlation GEE fit
+#'
+#' Same sandwich formula as \code{vargee}, but the working correlation matrix
+#' is the one supplied by the caller through
+#' \code{matrix_inverse_estimated}, so that the variance matches the fit of
+#' \code{geq_BIC}. No correlation parameter is estimated.
+#'
+#' @param Time vector of right-censored follow-up times.
+#' @param Status event indicator, 1 = observed failure, 0 = right-censored.
+#' @param X covariate matrix, one row per observation.
+#' @param id cluster label, of the same length as \code{Time}.
+#' @param beta coefficients returned by \code{geq_BIC}.
+#' @param matrix_inverse_estimated inverse of the working correlation matrix
+#'   used in the fit.
+#'
+#' @return a list with the variance vector \code{var_beta} and the standard
+#'   errors \code{sd_beta}.
 vargee_BIC <- function(Time, Status, X, id, beta, matrix_inverse_estimated) {
-  Kn<- length(id)
+  Kn <- length(id)
   K <- length(unique(id))
   n <- as.vector(table(id))
 
-  mu <- exp(X %*% beta )
+  ## Conditional mean of the promotion time at the fitted coefficients
+  mu <- exp(X %*% beta)
 
-  dRbet <- sapply(1:sum(n),function(i){
-    sum( mu*(Time>=Time[i]) )
+  ## Risk-set sums, Lagrange multiplier and cumulative baseline hazard
+  dRbet <- sapply(1:sum(n), function(i) {
+    sum(mu * (Time >= Time[i]))
   })
-  Rbet.min <- min(dRbet[Status==1])
-  interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-  lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                    dRbet=dRbet,delta=Status)$root
+  Rbet.min <- min(dRbet[Status == 1])
+  interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+  lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                    dRbet = dRbet, delta = Status)$root
 
-  baseF <- sapply(Time,function(tmj){
-    sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+  baseF <- sapply(Time, function(tmj) {
+    sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
   })
 
+  ## Pseudo-response, residual vector and Pearson residuals
   baseF1 <- baseF
-  baseF1[baseF1==0] <- 1e-8
-  S1 <- (Status - mu*baseF)
+  baseF1[baseF1 == 0] <- 1e-8
+  S1 <- (Status - mu * baseF)
 
-  Y1 <- Status/baseF1
+  Y1 <- Status / baseF1
 
   be <- beta
-  g1 <- rep(1,Kn)
-  S1=Y1-mu
-  res <- as.vector((Y1 - mu)/sqrt(mu))
-  rres <- 0
-  pphi <- sum(res^2)/(sum(n) - dim(X)[2])
+  g1 <- rep(1, Kn)
+  S1 = Y1 - mu
+  res <- as.vector((Y1 - mu) / sqrt(mu))
 
+  ## Over-dispersion parameter
+  rres <- 0
+  pphi <- sum(res^2) / (sum(n) - dim(X)[2])
+
+  ## Reshape the residuals into a K x max(n) matrix, one row per cluster
   resm <- matrix(0, ncol = K, nrow = max(n))
   for (i in 1:K) {
     resm[1:n[i], i] <- res[id == i]
   }
   res <- resm
   res <- t(res)
- 
 
-
+  ## Derivative of the estimating function with respect to beta, accumulated
+  ## cluster by cluster
   z2 <- X
   c2 <- Status
   mu2 <- exp(z2 %*% be)
@@ -531,9 +633,8 @@ vargee_BIC <- function(Time, Status, X, id, beta, matrix_inverse_estimated) {
     for (w1 in 1:dim(z2)[2]) {
       for (i in 1:K) {
 
-       
-          QC <- matrix_inverse_estimated
-       
+        ## Working correlation matrix supplied by the caller
+        QC <- matrix_inverse_estimated
 
         IQ1 <- QC
         B2 <- matrix(0, n[i], n[i])
@@ -553,18 +654,19 @@ vargee_BIC <- function(Time, Status, X, id, beta, matrix_inverse_estimated) {
         D2 <- BB1
         E2 <- z22[, w1] * mu22
         G2 <- diag(g22 * baseF22)
-        ABC1[i] <- A2 %*% (B2 %*%  C2 - D2 %*% G2 %*% E2)
+        ABC1[i] <- A2 %*% (B2 %*% C2 - D2 %*% G2 %*% E2)
       }
       VA1[v, w1] <- sum(ABC1) * (pphi^(-1))
       ABC1 <- rep(0, K)
     }
   }
 
-
+  ## Model-based part of the sandwich
   M <- -VA1
 
+  ## Empirical part of the sandwich, accumulated over the clusters
   fdv <- rep(0, dim(X)[2])
-  fdm <- matrix(0,dim(X)[2], dim(X)[2] )
+  fdm <- matrix(0, dim(X)[2], dim(X)[2])
   for (i in 1:K) {
     z22 <- X[id == i, ]
     mu22 <- mu[id == i]
@@ -575,261 +677,306 @@ vargee_BIC <- function(Time, Status, X, id, beta, matrix_inverse_estimated) {
     c22 <- c2[id == i]
     C2 <- (c22) - mu22 * baseF01
 
-      Q1 <- matrix_inverse_estimated
-
+    ## Working correlation matrix supplied by the caller
+    Q1 <- matrix_inverse_estimated
 
     fdv <- t(mu22m %*% z22) %*% ginv(sqrt(mu22m)) %*% Q1 %*% ginv(sqrt(mu22m) * pphi) %*% C2
     fdm1 <- fdv %*% t(fdv)
     fdm <- fdm + fdm1
   }
 
+  ## Sandwich variance and standard errors
   vcm <- ginv(M) %*% fdm %*% t(ginv(M))
-  var_beta <- diag( as.matrix(vcm) )
+  var_beta <- diag(as.matrix(vcm))
   sd_beta <- sqrt(var_beta)
   list(var_beta = var_beta, sd_beta = sd_beta)
 }
 
 
-#' Title Estimation the covariate coefficients using the QIF approach
+#' QIF estimation of the regression coefficients
 #'
-#' @description Estimation the covariate coefficients using the QIF approach.
+#' Estimates the regression coefficients by the quadratic inference
+#' functions, which write the inverse of the working correlation matrix as a
+#' linear combination of basis matrices: the identity and, when the structure
+#' is not independent, the matrix of the within-cluster neighbours.
 #'
-#' @param Time right censored data which is the follow up time.
-#' @param Status right censored data which is the follow up time.
-#' @param X a matrix of covariates that that may have effect on the failure times.
-#' @param beta the initial value of the covariate coefficients.
-#' @param id a vector which identifies the clusters. The length of \code{id} should be the same as the number of observations.
-#' @param eps tolerance for convergence. The default is \code{eps = 1e-6}. Iteration stops once the relative change in deviance is less than \code{eps}.
-#' @param corstr a character string specifying the correlation structure. The following are permitted: \code{independence}, \code{exchangeable} and \code{AR1}.
-#' @param itermax specifies the maximum iteration number. If the convergence criterion is not met, the iteration will be stopped after \code{itermax} iterations and
-#' the estimates will be based on the last iteration.
+#' @param Time vector of right-censored follow-up times.
+#' @param Status event indicator, 1 = observed failure, 0 = right-censored.
+#' @param X covariate matrix, one row per observation.
+#' @param beta initial value of the regression coefficients.
+#' @param id cluster label; its length must equal the number of observations.
+#' @param eps convergence tolerance for the coefficients.
+#' @param corstr working correlation structure, \code{"exchangeable"} or
+#'   \code{"AR1"}; \code{"independence"} reduces the estimator to the
+#'   independence case.
+#' @param itermax maximum number of iterations.
 #'
-#' @export qeq
-
+#' @return a list with the estimated coefficients \code{beta} and the
+#'   convergence flag \code{convergence}.
+#'
+#' @export
 qeq <- function(Time, Status, X, beta, id, eps, corstr, itermax) {
 
-
-  t11 <- sort(Time[Status==1])
+  ## Ordered failure times and the number of observed events
+  t11 <- sort(Time[Status == 1])
   kk <- sum(Status)
+
+  ## Number of clusters and the vector of cluster sizes
   K <- length(unique(id))
   n <- as.vector(table(id))
-  qbeta <- beta1 <-beta
 
-  mu <- exp(X %*% qbeta )
+  ## Starting values of the Newton-Raphson iteration
+  qbeta <- beta1 <- beta
 
-  dRbet <- sapply(1:sum(n),function(i){
-    sum( mu*(Time>=Time[i]) )
+  ## Conditional mean of the promotion time
+  mu <- exp(X %*% qbeta)
+
+  ## Risk-set sums, Lagrange multiplier and cumulative baseline hazard
+  dRbet <- sapply(1:sum(n), function(i) {
+    sum(mu * (Time >= Time[i]))
   })
-  Rbet.min <- min(dRbet[Status==1])
-  interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-  lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                    dRbet=dRbet,delta=Status)$root
+  Rbet.min <- min(dRbet[Status == 1])
+  interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+  lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                    dRbet = dRbet, delta = Status)$root
 
-  baseF <- sapply(Time,function(tmj){
-    sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+  baseF <- sapply(Time, function(tmj) {
+    sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
   })
 
   SK1 <- 1
-  repeat{
-    mu <- exp(X %*% qbeta )
+  repeat {
+
+    ## Conditional mean and residual vector at the current coefficients
+    mu <- exp(X %*% qbeta)
     S1 <- Status - mu * baseF
-    if(corstr=="independence"){
-      G=matrix(0,dim(X)[2],1)
-      C=matrix(0,dim(X)[2],dim(X)[2])
-      G1=matrix(0,dim(X)[2],dim(X)[2])
-    }else{
-      G=matrix(0,2*dim(X)[2],1)
-      C=matrix(0,2*dim(X)[2],2*dim(X)[2])
-      G1=matrix(0,2*dim(X)[2],dim(X)[2])
+
+    ## Storage for the aggregated extended score, its covariance and its
+    ## derivative; the dimensions double when a second basis matrix is used
+    if (corstr == "independence") {
+      G = matrix(0, dim(X)[2], 1)
+      C = matrix(0, dim(X)[2], dim(X)[2])
+      G1 = matrix(0, dim(X)[2], dim(X)[2])
+    } else {
+      G = matrix(0, 2 * dim(X)[2], 1)
+      C = matrix(0, 2 * dim(X)[2], 2 * dim(X)[2])
+      G1 = matrix(0, 2 * dim(X)[2], dim(X)[2])
     }
+
     for (i in 1:K) {
-      M1 <-  diag(n[i])
-      if(corstr=="exchangeable"){
-        M2 <- matrix(1,n[i],n[i])
+      ## Basis matrices of cluster i: the identity, plus the neighbour matrix
+      ## of the working structure
+      M1 <- diag(n[i])
+      if (corstr == "exchangeable") {
+        M2 <- matrix(1, n[i], n[i])
         diag(M2) <- 0
-      }else if(corstr=="AR1"){
-        M2 <- matrix(0,n[i],n[i])
-        M2[1,2]<-1
-        for(o in 2:(n[i]-1)){             #改
-          M2[o,o+1] <-1
-          M2[o,o-1] <-1
+      } else if (corstr == "AR1") {
+        M2 <- matrix(0, n[i], n[i])
+        M2[1, 2] <- 1
+        for (o in 2:(n[i] - 1)) {
+          M2[o, o + 1] <- 1
+          M2[o, o - 1] <- 1
         }
-        M2[n[i],n[i]-1]<-1
+        M2[n[i], n[i] - 1] <- 1
       }
 
-      W1=diag(baseF[id==i])
-      D1=diag(mu[id==i])%*%(as.matrix(X[id==i,]))
+      ## Derivative of mu with respect to beta
+      W1 = diag(baseF[id == i])
+      D1 = diag(mu[id == i]) %*% (as.matrix(X[id == i, ]))
 
-      V1=MASS::ginv( sqrt(diag(mu[id==i])) )%*%M1%*%MASS::ginv( sqrt(diag(mu[id==i])) )
-      G_1=-t(D1)%*%V1%*%S1[id==i]
-      VA1 <- t(D1)%*%V1%*%W1%*%D1
-      if( corstr!="independence"){
-        V2=MASS::ginv( sqrt(diag(mu[id==i])) )%*%M2%*%MASS::ginv( sqrt(diag(mu[id==i])) )
-        G_1=rbind(G_1,t(D1)%*%V2%*%S1[id==i])
-        VA1=rbind( VA1,-t(D1)%*%V2%*%W1%*%D1)
+      ## Extended score and its derivative for the first basis matrix
+      V1 = MASS::ginv(sqrt(diag(mu[id == i]))) %*% M1 %*% MASS::ginv(sqrt(diag(mu[id == i])))
+      G_1 = -t(D1) %*% V1 %*% S1[id == i]
+      VA1 <- t(D1) %*% V1 %*% W1 %*% D1
+      ## Second basis matrix, for the dependent structures
+      if (corstr != "independence") {
+        V2 = MASS::ginv(sqrt(diag(mu[id == i]))) %*% M2 %*% MASS::ginv(sqrt(diag(mu[id == i])))
+        G_1 = rbind(G_1, t(D1) %*% V2 %*% S1[id == i])
+        VA1 = rbind(VA1, -t(D1) %*% V2 %*% W1 %*% D1)
       }
-      G=G+G_1
-      C=C+G_1%*%t(G_1)
-      G1<-G1 +  VA1
+      G = G + G_1
+      C = C + G_1 %*% t(G_1)
+      G1 <- G1 + VA1
     }
 
+    ## Quadratic inference function and its derivative
+    Q1 = t(G1) %*% ginv(C) %*% G
+    Q2 = t(G1) %*% ginv(C) %*% G1
 
-    Q1=t(G1)%*%ginv(C)%*%G
-    Q2=t(G1)%*%ginv(C)%*%G1
+    ## Newton-Raphson update
+    qbeta = qbeta - ginv(Q2) %*% Q1
 
+    ## Refresh mu, the risk-set sums, the baseline and the residuals
+    mu <- exp(X %*% qbeta)
 
-    qbeta=qbeta-ginv(Q2)%*%Q1
-
-    mu <- exp(X %*% qbeta )
-
-    dRbet <- sapply(1:sum(n),function(i){
-      sum( mu*(Time>=Time[i]) )
+    dRbet <- sapply(1:sum(n), function(i) {
+      sum(mu * (Time >= Time[i]))
     })
-    Rbet.min <- min(dRbet[Status==1])
-    interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-    lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                      dRbet=dRbet,delta=Status)$root
+    Rbet.min <- min(dRbet[Status == 1])
+    interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+    lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                      dRbet = dRbet, delta = Status)$root
 
-    baseF <- sapply(Time,function(tmj){
-      sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+    baseF <- sapply(Time, function(tmj) {
+      sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
     })
 
-    S1 <- (Status - mu*baseF)
+    S1 <- (Status - mu * baseF)
 
-    if( any(abs( qbeta-beta1)>eps) & SK1 <= itermax) {
+    ## Stopping rule
+    if (any(abs(qbeta - beta1) > eps) & SK1 <= itermax) {
       beta1 <- qbeta
       SK1 <- SK1 + 1
-    }else break
+    } else break
   }
 
   convergence <- (SK1 <= itermax)
-  list(beta = qbeta, convergence=convergence)
+  list(beta = qbeta, convergence = convergence)
 }
 
-#' Title  Estimate Variance of coefficients estimation from the QIF approach with a sandwich formula
-#'
-#' @description Calculate the variance estimates using the sandwich formula.
-#'
-#' @param Time right censored data which is the follow up time.
-#' @param Status the censoring indicator, normally 0 = event of interest happens, and 0 = censoring
-#' @param X a matrix of covariates that may have effect on the failure times.
-#' @param id a vector which identifies the clusters. The length of \code{id} should be the same as the number of observations.
-#' @param beta covariate coefficients estimation from QIF method.
-#' @param corstr a character string specifying the correlation structure. The following are permitted: \code{independence}, \code{exchangeable} and \code{AR1}.
-#'
-#' @export varqif
 
+#' Sandwich variance of the QIF estimator
+#'
+#' Computes the sandwich formula for the estimator returned by \code{qeq},
+#' using the same pair of basis matrices as in the fit.
+#'
+#' @param Time vector of right-censored follow-up times.
+#' @param Status event indicator, 1 = observed failure, 0 = right-censored.
+#' @param X covariate matrix, one row per observation.
+#' @param id cluster label, of the same length as \code{Time}.
+#' @param beta coefficients returned by \code{qeq}.
+#' @param corstr working correlation structure used in the fit.
+#'
+#' @return a list with the variance vector \code{var_beta} and the standard
+#'   errors \code{sd_beta}.
+#'
+#' @export
 varqif <- function(Time, Status, X, id, beta, corstr) {
-  Kn<- length(id)
+  Kn <- length(id)
   K <- length(unique(id))
   n <- as.vector(table(id))
-  mu <- exp(X %*% beta )
-  
-  dRbet <- sapply(1:sum(n),function(i){
-    sum( mu*(Time>=Time[i]) )
+
+  ## Conditional mean of the promotion time at the fitted coefficients
+  mu <- exp(X %*% beta)
+
+  ## Risk-set sums, Lagrange multiplier and cumulative baseline hazard
+  dRbet <- sapply(1:sum(n), function(i) {
+    sum(mu * (Time >= Time[i]))
   })
-  Rbet.min <- min(dRbet[Status==1])
-  interval <- c(Rbet.min-sum(Status),Rbet.min-1)
-  lambet <- uniroot(getlambda,interval,tol = .Machine$double.eps^0.75,
-                    dRbet=dRbet,delta=Status)$root
-  
-  baseF <- sapply(Time,function(tmj){
-    sum( (Time<=tmj)[Status==1]/(dRbet[Status==1]-lambet) )
+  Rbet.min <- min(dRbet[Status == 1])
+  interval <- c(Rbet.min - sum(Status), Rbet.min - 1)
+  lambet <- uniroot(getlambda, interval, tol = .Machine$double.eps^0.75,
+                    dRbet = dRbet, delta = Status)$root
+
+  baseF <- sapply(Time, function(tmj) {
+    sum((Time <= tmj)[Status == 1] / (dRbet[Status == 1] - lambet))
   })
+
+  ## Pseudo-response and residual vector
   baseF1 <- baseF
-  baseF1[baseF1==0] <- 1e-8
-  S1 <- (Status - mu*baseF)
-  
+  baseF1[baseF1 == 0] <- 1e-8
+  S1 <- (Status - mu * baseF)
+
   be <- beta
-  mu=exp(X%*%beta)
-  g1 <- rep(1,Kn)
+  mu = exp(X %*% beta)
+  g1 <- rep(1, Kn)
   xxxx <- X
   gg1 <- g1
-  
-  
-  if(corstr=="independence"){
+
+  ## Storage for the aggregated extended score, its covariance and its
+  ## derivative; the dimensions double when a second basis matrix is used
+  if (corstr == "independence") {
     VA1 <- matrix(0, dim(X)[2], dim(X)[2])
-    G=matrix(0,dim(X)[2],1)
-    C=matrix(0,dim(X)[2],dim(X)[2])
-  }else{
-    VA1 <- matrix(0, 2*dim(X)[2], dim(X)[2])
-    G=matrix(0,2*dim(X)[2],1)
-    C=matrix(0,2*dim(X)[2],2*dim(X)[2])
+    G = matrix(0, dim(X)[2], 1)
+    C = matrix(0, dim(X)[2], dim(X)[2])
+  } else {
+    VA1 <- matrix(0, 2 * dim(X)[2], dim(X)[2])
+    G = matrix(0, 2 * dim(X)[2], 1)
+    C = matrix(0, 2 * dim(X)[2], 2 * dim(X)[2])
   }
-  
-  
+
   for (i in 1:K) {
-    M1 <-  diag(n[i])
-    if(corstr=="exchangeable"){
-      M2 <-	matrix(1,n[i],n[i])
+    ## Basis matrices of cluster i: the identity, plus the neighbour matrix of
+    ## the working structure
+    M1 <- diag(n[i])
+    if (corstr == "exchangeable") {
+      M2 <- matrix(1, n[i], n[i])
       diag(M2) <- 0
-    }else if(corstr=="AR1"){
-      M2 <-	matrix(0,n[i],n[i])
-      M2[1,2]<-1
-      for(o in 2:(n[i]-1)){
-        M2[o,o+1] <-1
-        M2[o,o-1] <-1
+    } else if (corstr == "AR1") {
+      M2 <- matrix(0, n[i], n[i])
+      M2[1, 2] <- 1
+      for (o in 2:(n[i] - 1)) {
+        M2[o, o + 1] <- 1
+        M2[o, o - 1] <- 1
       }
-      M2[n[i],n[i]-1]<-1
+      M2[n[i], n[i] - 1] <- 1
     }
-    
-    W1=diag(baseF[id==i])
-    D1=diag(mu[id==i])%*%X[id==i,]
-    V1=MASS::ginv( sqrt(diag(mu[id==i])) )%*%M1%*%MASS::ginv( sqrt(diag(mu[id==i])) )
-    G_1=t(D1)%*%V1%*%S1[id==i]
-    G11=-t(D1)%*%V1%*%W1%*%D1
-    
-    if(corstr!="independence"){
-      V2=MASS::ginv( sqrt(diag(mu[id==i])) )%*%M2%*%MASS::ginv( sqrt(diag(mu[id==i])) )
-      G_1=rbind(G_1,t(D1)%*%V2%*%S1[id==i])
-      G11=rbind(G11,-t(D1)%*%V2%*%W1%*%D1)
+
+    ## Derivative of mu with respect to beta
+    W1 = diag(baseF[id == i])
+    D1 = diag(mu[id == i]) %*% X[id == i, ]
+
+    ## Extended score and its derivative for the first basis matrix
+    V1 = MASS::ginv(sqrt(diag(mu[id == i]))) %*% M1 %*% MASS::ginv(sqrt(diag(mu[id == i])))
+    G_1 = t(D1) %*% V1 %*% S1[id == i]
+    G11 = -t(D1) %*% V1 %*% W1 %*% D1
+
+    ## Second basis matrix, for the dependent structures
+    if (corstr != "independence") {
+      V2 = MASS::ginv(sqrt(diag(mu[id == i]))) %*% M2 %*% MASS::ginv(sqrt(diag(mu[id == i])))
+      G_1 = rbind(G_1, t(D1) %*% V2 %*% S1[id == i])
+      G11 = rbind(G11, -t(D1) %*% V2 %*% W1 %*% D1)
     }
-    
-    G=G+G_1
-    C=C+G_1%*%t(G_1)
-    VA1<-VA1+G11
+
+    G = G + G_1
+    C = C + G_1 %*% t(G_1)
+    VA1 <- VA1 + G11
   }
-  
-  M= -t(VA1)%*% ginv(C)%*%VA1
-  
+
+  ## Model-based part of the sandwich
+  M = -t(VA1) %*% ginv(C) %*% VA1
+
+  ## Empirical part of the sandwich, accumulated over the clusters
   fdv <- rep(0, dim(X)[2])
-  fdm <- matrix(0,dim(X)[2], dim(X)[2] )
+  fdm <- matrix(0, dim(X)[2], dim(X)[2])
   for (i in 1:K) {
     z22 <- X[id == i, ]
     mu22 <- mu[id == i]
     mu22m <- diag(mu22, n[i], n[i])
     baseF01 <- baseF[id == i]
-    G2 <- diag( baseF01)
+    G2 <- diag(baseF01)
     c22 <- Status[id == i]
     g11 <- g1[id == i]
-    C2 <- (c22) - mu22 *baseF01
+    C2 <- (c22) - mu22 * baseF01
     M1 <- diag(n[i])
-    if(corstr=="exchangeable"){
-      M2 <- matrix(1,n[i],n[i])
+    if (corstr == "exchangeable") {
+      M2 <- matrix(1, n[i], n[i])
       diag(M2) <- 0
-    }else if(corstr=="AR1"){
-      M2 <- matrix(0,n[i],n[i])
-      M2[1,2]<-1
-      for(o in 2:n[i]-1){
-        M2[o,o+1] <-1
-        M2[o,o-1] <-1
+    } else if (corstr == "AR1") {
+      M2 <- matrix(0, n[i], n[i])
+      M2[1, 2] <- 1
+      for (o in 2:n[i] - 1) {
+        M2[o, o + 1] <- 1
+        M2[o, o - 1] <- 1
       }
-      M2[n[i],n[i]-1]<-1
+      M2[n[i], n[i] - 1] <- 1
     }
-    if(corstr=="independence"){
-      fdv0= t(mu22m%*%z22)%*%MASS::ginv(sqrt(mu22m))%*%M1%*%MASS::ginv(sqrt(mu22m))%*%C2
-    }else{
-      fdv0= rbind(t(mu22m%*%z22)%*%MASS::ginv(sqrt(mu22m))%*%M1%*%MASS::ginv(sqrt(mu22m))%*%C2 ,
-                  t(mu22m%*%z22)%*%MASS::ginv(sqrt(mu22m))%*%M2%*%MASS::ginv(sqrt(mu22m))%*%C2 )
+    ## Extended empirical term, one block per basis matrix
+    if (corstr == "independence") {
+      fdv0 = t(mu22m %*% z22) %*% MASS::ginv(sqrt(mu22m)) %*% M1 %*% MASS::ginv(sqrt(mu22m)) %*% C2
+    } else {
+      fdv0 = rbind(t(mu22m %*% z22) %*% MASS::ginv(sqrt(mu22m)) %*% M1 %*% MASS::ginv(sqrt(mu22m)) %*% C2,
+                   t(mu22m %*% z22) %*% MASS::ginv(sqrt(mu22m)) %*% M2 %*% MASS::ginv(sqrt(mu22m)) %*% C2)
     }
-    
-    fdv <- t(VA1)%*%ginv(C)%*%fdv0
+
+    fdv <- t(VA1) %*% ginv(C) %*% fdv0
     fdm1 <- fdv %*% t(fdv)
     fdm <- fdm + fdm1
   }
+
+  ## Sandwich variance and standard errors
   vcm <- ginv(M) %*% fdm %*% t(ginv(M))
-  var_beta <- diag( as.matrix(vcm)  )
+  var_beta <- diag(as.matrix(vcm))
   sd_beta <- sqrt(var_beta)
   list(var_beta = var_beta, sd_beta = sd_beta)
 }
-
