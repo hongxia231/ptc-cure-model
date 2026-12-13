@@ -105,7 +105,7 @@ The data are public and are not redistributed here; install `MST` and run
   identical.
 * The application analyses a single data set, so its result matrices have one row
   and the estimates are stored in row 1 (for example
-  `geebeta_AR1[1, ] <- rbind(GE_AR1$beta[1:NN, ])`); the index 1 is intended and
+  `geebeta_AR1[1, ] = rbind(GE_AR1$beta[1:NN, ])`); the index 1 is intended and
   is not a loop counter.
 * `05-lars.R` closes with three plots of the sensitivity analysis. Their axis and
   title labels are the original strings, which are not comments and were left
